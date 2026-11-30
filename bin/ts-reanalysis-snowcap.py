@@ -93,8 +93,15 @@ SOURCES = {
         'rsn': 'SND-KGM3:ERA5+L:5109:1:0:1',
         'stl1': 'STL1-K:ERA5+L:5109:9:7:1',
         't2': 'T2-K:ERA5+L:5109:1:0:1',
-        # keys not known yet: give them here or in the yml (feature: key)
-        'e': '', 'slhf': '', 'sshf': '', 'str': '', 'ssr': '', 'ro': '', 'sf': '', 'tp': '', 'tmax': '',
+        'e': 'EVAP-M:ERA5+L:5109:1:0:1',
+        'slhf': 'FLLAT-JM2:ERA5+L:5109:1:0:1',
+        'sshf': 'FLSEN-JM2:ERA5+L:5109:1:0:1',
+        'str': 'RNETLWA-JM2:ERA5+L:5109:1:0:1',
+        'ssr': 'RNETSWA-JM2:ERA5+L:5109:1:0:1',
+        'ro': 'RO-M:ERA5+L:5109:1:0:1',
+        'sf': 'SNACC-KGM2:ERA5+L:5109:1:0:1',
+        'tp': 'RR-M:ERA5+L:5109:1:0:1',
+        'tmax': 'TMAX-24-K:ERA5+L:5109:1:0:1',
     }),
     'era5': dict(url='http://smartmet.xyz:8080', product='ERA5', batch=2000, keys={
         **{f'{v}{p}': f'{k}:ERA5:5021:2:{p}:1:0' for v, k in
