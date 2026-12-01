@@ -1,6 +1,6 @@
 # ml-cryoscope
 
-Machine learning tasks of work package 4 (WP4) in the [CryoSCOPE](https://cryoscope-project.eu/).
+Machine learning tasks of work package 4 (WP4) in the [CryoSCOPE](https://cryoscope-project.eu/) project.
 
 ## SWE ML model
 
