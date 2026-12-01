@@ -6,16 +6,23 @@
 #   All model versions:         Training explorer, Validation explorer                   (every model edition)
 #   SWE predictions (past):     15 days (500 m), seasonal 215 days (2.8 km), seasonal 215 days (9 km)   (final model, divided by start date)
 #   Compare model predictions:  10 and 15 days, seasonal                                  (every model edition, swe-ml-3 included)
+#   CLMS+SNOWCAP model:         Training                                                  (next model, SNOWCAP and CLMS SWE as target; in development)
 #   Latest SWE predictions:     web map with SmartMet WMS layers; click a spot for its ECXENS and ECXSF member time series
 # reads the outputs of the tuning script (models/, results/), the validation script (validationresults_<optuna_tag>/, one folder per model)
 # the ECXENS (15 days) vs SNOWCAP forecast validation script cryo-ecxens-performance.py (ecxens_validation/<model>/<start date>/<prediction>/,
 #   files named <model>_<start date>_<prediction>_<kind>[_<valid date>].png, written on this server), and older ECXENS runs of the
 #   previous script (validation_ecens/<model>/<start date>/<prediction>/ with swe_metrics.csv, swe_compare_*.png, ...)
-# and the seasonal ECXSF vs HKL validation script xgb-validate-swe-sf.py
+# the seasonal 2.8 km ECXSF vs SNOWCAP validation script cryo-ecxsf-performance.py (validation_sf/<model>/<start date>/<prediction>/,
+#   'layout': 'cryo-ecxsf' in run_info.json: the seasonal page then has the same views as the ECXENS page, per lead month),
+# and older seasonal runs of xgb-validate-swe-sf.py
 # (validation_sf/<model>/<start date>/<prediction>/ or validation_sf/<model>/<prediction>/, run_info.json in the folder above <prediction>/)
 # seasonal resolution (2.8 km or 9 km) of a run: 'resolution' or 'grid' in run_info.json (the validation script writes grid, e.g. 0.025°),
 #   else a _9km / _2.8km suffix on the model folder (FIN5_9km, FIN5_Alps_9km), else the folder it is in: SF_DIR 2.8 km, SF9_DIR 9 km
 # the Latest SWE predictions page reads the SmartMet Server directly: WMS for the map, the timeseries plugin for the clicked spot
+# results of older model versions live in <snowmodel directory>/OLDvers/ (SNOWMODEL_OLD_DIR): every folder above is looked up in the
+#   snowmodel directory first, then there (validationresults_*, models, results, ecxens_validation, validation_ecens, OLD-validation,
+#   validation_sf, validation_sf9km / validationresults_sf9km, and the location figures, also in figs/); a run found in both is taken
+#   from the snowmodel directory
 # run: in docker, see snowlook_setup.md (locally: streamlit run snowlook.py --server.port 8503)
 # needs: pip install streamlit plotly pandas numpy requests folium streamlit-folium
 import os,glob,json,contextlib
@@ -309,6 +316,9 @@ OVERVIEW_SECTIONS=[
     ('Compare model predictions','model editions side by side, swe-ml-3 included','#7a6a9e',[
         ('10 and 15 days','compare-10-15-days','ECXENS of several model editions side by side (older editions 10 days, swe-ml-2 and swe-ml-3 15 days), or any edition in detail'),
         ('Seasonal','compare-seasonal','ECXSF of several model editions side by side (2.8 km, 9 km or both), or any edition in detail')]),
+    ('CLMS+SNOWCAP model','next model, in development','#b07d2b',[
+        ('Training','clms-snowcap-training','the plan: SNOWCAP and CLMS satellite SWE together as the training target, '
+                                           'SNOWCAP locations and the ECA&D snow depth stations on maps')]),
 ]
 # colours inherit the light or dark theme; only the thin accent bar and the hover tint carry the section colour
 OVERVIEW_CSS=(
@@ -425,6 +435,8 @@ PUBLIC=os.environ.get('SNOWLOOK_PUBLIC','0')=='1'
 def path_input(label,value): return value if PUBLIC else st.text_input(label,value)
 with (contextlib.nullcontext() if PUBLIC else st.sidebar.expander('data paths',expanded=False)):
     base=path_input('snowmodel directory',os.environ.get('SNOWMODEL_DIR','/home/ubuntu/data/cryoscope/snowmodel/'))
+    # results of older model versions, moved out of the snowmodel directory; searched after it
+    OLD_DIR=path_input('older versions directory',os.environ.get('SNOWMODEL_OLD_DIR',os.path.join(base,'OLDvers')))
     optuna_db=path_input('optuna sqlite',os.environ.get('OPTUNA_DB','/home/ubuntu/data/ML/MLexperiments.sqlite3'))
     PRED_DIR=path_input('ECXENS (15 days) validation directory',os.environ.get('SWE_PRED_DIR',os.path.join(base,'ecxens_validation')))
     # older ECXENS results of the previous validation script (other file names), shown together with the new ones
@@ -438,19 +450,65 @@ with (contextlib.nullcontext() if PUBLIC else st.sidebar.expander('data paths',e
     WMS_URL=path_input('WMS address (latest predictions, public)',
                           os.environ.get('SWE_WMS_URL',(SMARTMET_URL+'/wms') if SMARTMET_URL else '')).rstrip('/')
 
+def _uniq(paths):
+    # normalised paths without repeats, order kept
+    out=[]
+    for p in paths:
+        n=os.path.normpath(p)
+        if n not in out: out.append(n)
+    return out
+# where results are looked for: the snowmodel directory first, then the older versions directory
+ROOTS=_uniq([base]+([OLD_DIR] if OLD_DIR and os.path.isdir(OLD_DIR) else []))
+def in_roots(*names):
+    # existing folders of these names under every root, the snowmodel directory first
+    return [p for p in _uniq(os.path.join(r,n) for r in ROOTS for n in names) if os.path.isdir(p)]
+def is_old(p):
+    # path inside the older versions directory
+    if not OLD_DIR: return False
+    o,n=os.path.normpath(OLD_DIR),os.path.normpath(p)
+    return n==o or n.startswith(o+os.sep)
+def rel_in(path,roots):
+    # path relative to the root it is in; roots in the older versions directory get its name in front (OLDvers/FIN5/20230210)
+    rn=os.path.normpath(path)
+    for root in roots:
+        root=os.path.normpath(root)
+        if rn==root or rn.startswith(root+os.sep):
+            r=os.path.basename(root) if rn==root else os.path.relpath(rn,root)
+            return (os.path.basename(os.path.normpath(OLD_DIR))+'/'+r) if is_old(root) and not is_old(base) else r
+    return path
+# ECXENS (15 days) validation folders: the ones set above, then the same names in every root
+PRED_DIRS=_uniq([p for p in (PRED_DIR,PRED_DIR_OLD) if os.path.isdir(p)]+in_roots('ecxens_validation','validation_ecens','OLD-validation'))
+# seasonal folders: 2.8 km (default) and 9 km; a folder in both lists counts as 2.8 km, as before
+SF_DIRS=_uniq([p for p in (SF_DIR,) if os.path.isdir(p)]+in_roots('validation_sf'))
+SF9_DIRS=[p for p in _uniq([p for p in (SF9_DIR,) if os.path.isdir(p)]+in_roots('validation_sf9km','validationresults_sf9km')) if p not in SF_DIRS]
+# training runs and their figures
+MOD_DIRS=tuple(in_roots('models')) or (os.path.join(base,'models'),)
+RES_DIRS=tuple(in_roots('results')) or (os.path.join(base,'results'),)
+# location figures (training and validation location maps): the roots and a figs/ folder in each
+FIG_ROOTS=tuple(p for p in _uniq(x for r in ROOTS for x in (r,os.path.join(r,'figs'))) if os.path.isdir(p))
+def res_file(name):
+    # file of the training script: the first results folder that has it
+    return next((p for p in (os.path.join(d,name) for d in RES_DIRS) if os.path.exists(p)),os.path.join(RES_DIRS[0],name))
+def base_file(name):
+    # location figure: the first of FIG_ROOTS that has it
+    return next((p for p in (os.path.join(d,name) for d in FIG_ROOTS) if os.path.exists(p)),os.path.join(base,name))
+
 def read_json(p):
     try:
         with open(p) as f: return json.load(f)
     except Exception: return {}
 
-# validation folders written by the validation script (validationresults_<optuna_tag>/), newest first
-# only validationresults_<tag>/: the plain validationresults/ folder from before the per-model folders is left out
-val_dirs=sorted((os.path.basename(p) for p in glob.glob(os.path.join(base,'validationresults_*')) if os.path.isdir(p)),
-                key=lambda d:-os.path.getmtime(os.path.join(base,d)))
+# validation folders written by the validation script (validationresults_<optuna_tag>/), as full paths: the snowmodel directory
+# first, then the older versions directory, newest first in each (so a tag in both is taken from the snowmodel directory).
+# only validationresults_<tag>/: the plain validationresults/ folder from before the per-model folders is left out.
+# os.path.join(base,d) with a full path d gives d, so the code below works with these as it did with folder names
+val_dirs=sorted((os.path.normpath(p) for r in ROOTS for p in glob.glob(os.path.join(glob.escape(r),'validationresults_*')) if os.path.isdir(p)),
+                key=lambda d:(ROOTS.index(os.path.dirname(d)) if os.path.dirname(d) in ROOTS else len(ROOTS),-os.path.getmtime(d)))
 def val_dir_tag(d):
     # model tag of a validation folder: optuna_tag in run_info.json, else the folder name after validationresults_
     tag=read_json(os.path.join(base,d,'run_info.json')).get('optuna_tag')
     if tag: return tag
+    d=os.path.basename(os.path.normpath(d))
     return d[len('validationresults_'):] if d.startswith('validationresults_') else d
 def val_complete(d):
     # unfinished runs have complete=False in run_info.json; older folders without the flag count as finished
@@ -464,7 +522,7 @@ def val_dir_for(stem):
     for d in val_dirs:
         if read_json(os.path.join(base,d,'run_info.json')).get('training_stem')==stem: return d
     return None
-MOD_DIR=os.path.join(base,'models'); RES_DIR=os.path.join(base,'results')
+MOD_DIR,RES_DIR=MOD_DIRS[0],RES_DIRS[0]   # first ones, for messages; files are looked up in every one
 VAL_DIR=FIG_DIR=None   # set by use_val() on the Independent validation and Validation explorer pages
 if not PUBLIC and st.sidebar.button('reload files'):
     st.cache_data.clear(); st.cache_resource.clear()
@@ -590,9 +648,13 @@ def feature_table(feats,g,s):
 # Data loaders
 # ---------------------------------------------------------------
 @st.cache_data(ttl=60,show_spinner=False)
-def training_runs(mod_dir):
-    out=[]
-    for p in glob.glob(os.path.join(mod_dir,'hyperparams_swe_*.json')):
+def training_runs(mod_dirs):
+    # every models folder (MOD_DIRS); a run (stem) in more than one is taken from the first
+    if isinstance(mod_dirs,str): mod_dirs=(mod_dirs,)
+    out=[]; seen=set()
+    for p in [p for d in mod_dirs for p in sorted(glob.glob(os.path.join(glob.escape(d),'hyperparams_swe_*.json')))]:
+        if os.path.basename(p) in seen: continue
+        seen.add(os.path.basename(p))
         try:
             with open(p) as f: h=json.load(f)
         except Exception: continue
@@ -611,7 +673,7 @@ def use_val(d):
 
 def val_models():
     # training runs, validated model editions (newest training first) and editions not validated yet
-    runs=training_runs(MOD_DIR)
+    runs=training_runs(MOD_DIRS)
     trained=list(dict.fromkeys(r['optuna_tag'] for r in runs))   # newest training run first
     tags=[t for t in trained if t in VAL_BY_TAG]+sorted(t for t in VAL_BY_TAG if t not in trained)
     todo=[t for t in trained if t not in VAL_BY_TAG]
@@ -621,7 +683,7 @@ def pick_val_model():
     # model edition selection for the Validation explorer page; shares the choice with the Training explorer page
     runs,tags,todo=val_models()
     if not tags:
-        st.warning(f'no validationresults_<tag>/ folders with validation_metrics.csv in {base}')
+        st.warning(f"no validationresults_<tag>/ folders with validation_metrics.csv in {' or '.join(ROOTS)}")
         if todo: st.code('python xgb-validate-cryo-swe.py missing',language='bash')
         return None
     keep=st.session_state.get('edition_keep')
@@ -834,22 +896,18 @@ def fc_runs(pdir,known=()):
     out=[r for r in out if r['base_time'] is None or not case_hidden(f"{r['base_time']:%Y-%m-%d}")]
     return sorted(out,key=lambda r:r['base_time'] if r['base_time'] is not None else pd.Timestamp('1900-01-01'),reverse=True)
 def fc_all_runs():
-    # runs of the new folder (PRED_DIR) and of the older one (PRED_DIR_OLD); a run with the same model, region and start date in both
-    # is taken from the new folder. Newest start date first
-    out=fc_runs(PRED_DIR)
-    if os.path.normpath(PRED_DIR_OLD)!=os.path.normpath(PRED_DIR):
-        have={(r['model'],r['region'],r['base_time']) for r in out}
-        out=out+[r for r in fc_runs(PRED_DIR_OLD) if (r['model'],r['region'],r['base_time']) not in have]
+    # runs of every ECXENS validation folder (PRED_DIRS: new, older, then the same in the older versions directory); a run with the
+    # same model, region and start date in more than one is taken from the first folder. Newest start date first
+    out=[]; have=set()
+    key=lambda r:(r['model'],r['region'],r['base_time'])
+    for d in PRED_DIRS:
+        new=[r for r in fc_runs(d) if key(r) not in have]
+        have|={key(r) for r in new}; out+=new
     return sorted(out,key=lambda r:r['base_time'] if r['base_time'] is not None else pd.Timestamp('1900-01-01'),reverse=True)
 
 def fc_rel(run):
     # run folder relative to the validation folder it is in
-    rn=os.path.normpath(run)
-    for root in (PRED_DIR,PRED_DIR_OLD):
-        root=os.path.normpath(root)
-        if rn==root: return os.path.basename(root)
-        if rn.startswith(root+os.sep): return os.path.relpath(rn,root)
-    return run
+    return rel_in(run,PRED_DIRS)
 
 def fc_run_label(r):
     bt=r['base_time']
@@ -1072,9 +1130,9 @@ def page_training(): training_view(explorer=False)
 def page_training_explorer(): training_view(explorer=True)
 
 def training_view(explorer):
-    runs=training_runs(MOD_DIR)
+    runs=training_runs(MOD_DIRS)
     if not runs:
-        st.warning(f'no hyperparams_swe_*.json in {MOD_DIR}'); return
+        st.warning(f"no hyperparams_swe_*.json in {' or '.join(MOD_DIRS)}"); return
 
     # model edition (optuna_tag), newest first
     eds=list(dict.fromkeys(r['optuna_tag'] for r in runs))
@@ -1093,7 +1151,7 @@ def training_view(explorer):
     er=[r for r in runs if r['optuna_tag']==ed]
     stem=st.selectbox('training run',[r['stem'] for r in er],key=f'run_{ed}') if len(er)>1 else er[0]['stem']
     h=next(r for r in er if r['stem']==stem)
-    P=lambda name,ext='png': os.path.join(RES_DIR,f'{name}_{stem}.{ext}')
+    P=lambda name,ext='png': res_file(f'{name}_{stem}.{ext}')
 
     if explorer: st.header(f'Training run: {edition_name(h["optuna_tag"])}')
     else: st.title(f'Training and model performance: {edition_name(h["optuna_tag"])}')
@@ -1109,7 +1167,7 @@ def training_view(explorer):
     vd=val_dir_for(stem)
     vmr=read_csv(os.path.join(base,vd,'validation_metrics.csv')) if vd else None
     if vmr is not None:
-        st.markdown(f'**Independent validation of this run** (`{vd}`, validation locations not used in training, all rows)')
+        st.markdown(f'**Independent validation of this run** (`{rel_in(vd,ROOTS)}`, validation locations not used in training, all rows)')
         table(train_vs_indep(h,vmr).round(3),hide_index=True)
     else:
         st.info(f"no independent validation for this run yet: python xgb-validate-cryo-swe.py {h['optuna_tag']}")
@@ -1232,7 +1290,7 @@ def training_view(explorer):
             st.code(', '.join(h.get('features',[])),language=None)
             st.markdown('**Setup**')
             st.json({k:h[k] for k in meta if k in h and k!='features'},expanded=False)
-        mp=os.path.join(MOD_DIR,f'mdl_swe_{stem}.json')
+        mp=os.path.join(os.path.dirname(h['_path']),f'mdl_swe_{stem}.json')
         st.caption(f'model file: {mp} ({mtime(mp) and os.path.getsize(mp)/1e6:.1f} MB)' if os.path.exists(mp) else f'model file missing: {mp}')
         st.download_button('download hyperparams json',json.dumps({k:v for k,v in h.items() if not k.startswith('_')},indent=2),
                            file_name=os.path.basename(h['_path']),mime='application/json')
@@ -1240,7 +1298,7 @@ def training_view(explorer):
     if 'All figures' in T:
         with T['All figures']:
             # every figure the training script wrote for this run: results/*_<variant>_<domain>_<optuna_tag>.png
-            figs=sorted(glob.glob(os.path.join(RES_DIR,f'*_{stem}.png')))
+            figs=sorted({os.path.basename(x):x for d in reversed(RES_DIRS) for x in glob.glob(os.path.join(glob.escape(d),f'*_{stem}.png'))}.values())
             if not figs:
                 st.info(f'no figures for {stem} in {RES_DIR}')
             else:
@@ -1257,7 +1315,7 @@ def training_view(explorer):
 
     with T['Training locations']:
         # terrain and forest of the training locations (same for every run): maps of height, slope, aspect, canopy height and histograms
-        areas=[a for a in TRAIN_LOC_FIGS if glob.glob(os.path.join(base,TRAIN_LOC_FIGS[a]+'_*.png'))]
+        areas=[a for a in TRAIN_LOC_FIGS if any(glob.glob(os.path.join(glob.escape(d),TRAIN_LOC_FIGS[a]+'_*.png')) for d in FIG_ROOTS)]
         if not areas:
             st.info(f"no training location figures ({', '.join(v+'_*.png' for v in TRAIN_LOC_FIGS.values())}) in {base}")
         else:
@@ -1267,19 +1325,19 @@ def training_view(explorer):
                        'so they are the same for every training run.')
             if area=='both side by side':
                 for kind,cap in TRAIN_LOC_KINDS:
-                    figs=[os.path.join(base,f'{TRAIN_LOC_FIGS[a]}_{kind}.png') for a in areas]
+                    figs=[base_file(f'{TRAIN_LOC_FIGS[a]}_{kind}.png') for a in areas]
                     if not any(os.path.exists(f) for f in figs): continue
                     st.markdown(f'**{cap}**')
                     for col,a,f in zip(st.columns(len(areas)),areas,figs):
                         with col: img(f,a)
             else:
-                pre=os.path.join(base,TRAIN_LOC_FIGS[area])
-                maps=[(f'{pre}_{k}.png',c) for k,c in TRAIN_LOC_KINDS if k.startswith('map_') and os.path.exists(f'{pre}_{k}.png')]
+                fp=lambda k: base_file(f'{TRAIN_LOC_FIGS[area]}_{k}.png')
+                maps=[(fp(k),c) for k,c in TRAIN_LOC_KINDS if k.startswith('map_') and os.path.exists(fp(k))]
                 cols=st.columns(2)
                 for i,(f,c) in enumerate(maps):
                     with cols[i%2]: img(f,f'{area}: {c}')
                 for k,c in TRAIN_LOC_KINDS:
-                    if not k.startswith('map_') and os.path.exists(f'{pre}_{k}.png'): img(f'{pre}_{k}.png',f'{area}: {c}')
+                    if not k.startswith('map_') and os.path.exists(fp(k)): img(fp(k),f'{area}: {c}')
 
 def compare_editions(runs,h):
     # newest run of each edition for the same domain as the selected run
@@ -1316,7 +1374,7 @@ def compare_editions(runs,h):
     # Pareto fronts on top of each other, chosen trial circled
     fig=go.Figure()
     for r in cmp:
-        par=read_csv(os.path.join(RES_DIR,f"optuna_pareto_{r['stem']}.csv"))
+        par=read_csv(res_file(f"optuna_pareto_{r['stem']}.csv"))
         if par is None: continue
         par=par.sort_values('valid_rmse')
         fig.add_scatter(x=par['valid_rmse'],y=par['valid_kge'],mode='lines+markers',name=edition_name(r['optuna_tag']))
@@ -1331,7 +1389,7 @@ def compare_editions(runs,h):
     # SHAP share per feature and per feature group
     parts=[]
     for r in cmp:
-        s=read_csv(os.path.join(RES_DIR,f"shap_importance_{r['stem']}.csv"))
+        s=read_csv(res_file(f"shap_importance_{r['stem']}.csv"))
         if s is not None and s['mean_abs_shap'].sum()>0:
             parts.append(s.assign(**{'share %':100*s['mean_abs_shap']/s['mean_abs_shap'].sum(),
                                      'edition':edition_name(r['optuna_tag'])}))
@@ -1365,7 +1423,7 @@ def page_validation():
     tag=used_model(tags)
     if tag is None:
         st.title('Independent validation')
-        st.warning(f'no independent validation of the final model {USED_MODEL} yet (validationresults_<tag>/ with validation_metrics.csv in {base})')
+        st.warning(f'no independent validation of the final model {USED_MODEL} yet (validationresults_<tag>/ with validation_metrics.csv in {' or '.join(ROOTS)})')
         st.code(f'python xgb-validate-cryo-swe.py {USED_MODEL}',language='bash')
         return
     use_val(VAL_BY_TAG[tag])
@@ -1522,7 +1580,7 @@ def val_results(tag):
             if os.path.basename(p) in pick: img(p,os.path.basename(p))
 
     with tabs[5]:
-        h=next((x for x in training_runs(MOD_DIR) if x['stem']==info.get('training_stem')),None)
+        h=next((x for x in training_runs(MOD_DIRS) if x['stem']==info.get('training_stem')),None)
         if h is None:
             st.info('no training run linked to this folder (run_info.json missing or its hyperparams file not found)')
         else:
@@ -1535,7 +1593,7 @@ def val_results(tag):
     with tabs[6]:
         sv=read_csv(os.path.join(VAL_DIR,f'shap_importance_{mname}model.csv'))
         stn=info.get('training_stem')
-        stv=read_csv(os.path.join(RES_DIR,f'shap_importance_{stn}.csv')) if stn else None
+        stv=read_csv(res_file(f'shap_importance_{stn}.csv')) if stn else None
         if sv is None:
             st.info(f'no shap_importance_{mname}model.csv in this folder')
         else:
@@ -1553,7 +1611,7 @@ def val_results(tag):
 
     with tabs[7]:
         # maps of the independent validation locations (same for every validation run)
-        areas=[a for a in VAL_LOC_FIGS if os.path.exists(os.path.join(base,VAL_LOC_FIGS[a]))]
+        areas=[a for a in VAL_LOC_FIGS if os.path.exists(base_file(VAL_LOC_FIGS[a]))]
         if not areas:
             st.info(f"no validation location maps ({', '.join(VAL_LOC_FIGS.values())}) in {base}")
         else:
@@ -1564,13 +1622,13 @@ def val_results(tag):
                        'The terrain of the training locations is on the Training and model performance page, tab Training locations.')
             show=areas if a=='both side by side' else [a]
             for col,x in zip(st.columns(len(show)),show):
-                with col: img(os.path.join(base,VAL_LOC_FIGS[x]),f'{x}: validation locations')
+                with col: img(base_file(VAL_LOC_FIGS[x]),f'{x}: validation locations')
 
 def val_iterations():
     # every validated model edition side by side: independent scores per domain and monthly scores
-    runs=training_runs(MOD_DIR)
+    runs=training_runs(MOD_DIRS)
     if not VAL_BY_TAG:
-        st.info(f'no validationresults_<tag>/ folders with validation_metrics.csv in {base}'); return
+        st.info(f"no validationresults_<tag>/ folders with validation_metrics.csv in {' or '.join(ROOTS)}"); return
     c1,c2=st.columns(2)
     subset=c1.radio('rows',['all_rows','snow_rows'],horizontal=True,key='valx_cmp_rows',
                     format_func=lambda s:'all rows' if s=='all_rows' else 'snow rows (obs or pred > 0)')
@@ -1712,7 +1770,7 @@ def fc_no_runs():
     st.markdown(f'Run the forecast validation script, it writes straight into `{PRED_DIR}` as `<model>/<start date>/<prediction>/`, '
                 'for example `swe-ml-2/20261121/ensmean/`:')
     st.code('python cryo-ecxens-performance.py 20261121 swe-ml-2',language='bash')
-    st.caption(f'Older results of the previous script are read from {PRED_DIR_OLD}.')
+    st.caption('Older results are read from '+', '.join(p for p in PRED_DIRS if os.path.normpath(p)!=os.path.normpath(PRED_DIR))+'.')
 
 def fc_case_scores(r):
     # mean scores over all lead days of the ens mean (or the first prediction) of one run, for the start date table
@@ -2621,21 +2679,21 @@ def sf_runs(sdir,default_res=SF_RES[0],skip=()):
 
 def sf_all_runs():
     # 2.8 km and 9 km runs: SF_DIR (default 2.8 km) and SF9_DIR (default 9 km), newest start date first
-    same=os.path.normpath(SF9_DIR)==os.path.normpath(SF_DIR)
-    out=sf_runs(SF_DIR,SF_RES[0],() if same else (SF9_DIR,))
-    if not same: out=out+sf_runs(SF9_DIR,SF_RES[1])
+    # every 2.8 km folder (SF_DIRS) and 9 km folder (SF9_DIRS), the snowmodel directory first; a run with the same model, region,
+    # resolution and start date in more than one folder is taken from the first
+    out=[]; have=set()
+    key=lambda r:(r['model'],r['region'],r['res'],r['base_time'])
+    for dirs,res in ((SF_DIRS,SF_RES[0]),(SF9_DIRS,SF_RES[1])):
+        for d in dirs:
+            new=[r for r in sf_runs(d,res,tuple(SF9_DIRS)) if r['base_time'] is None or key(r) not in have]
+            have|={key(r) for r in new}; out+=new
     # start dates in CASE_HIDE are left out here, so they are in no table, chart or menu of any page
     out=[r for r in out if r['base_time'] is None or not case_hidden(f"{r['base_time']:%Y-%m-%d}")]
     return sorted(out,key=lambda r:r['base_time'] if r['base_time'] is not None else pd.Timestamp('1900-01-01'),reverse=True)
 
 def sf_rel(run):
     # run folder relative to the seasonal folder it is in
-    rn=os.path.normpath(run)
-    for root in (SF9_DIR,SF_DIR):
-        root=os.path.normpath(root)
-        if rn==root: return os.path.basename(root)
-        if rn.startswith(root+os.sep): return os.path.relpath(rn,root)
-    return run
+    return rel_in(run,sorted(SF9_DIRS+SF_DIRS,key=len,reverse=True))   # the deepest root first (a 9 km folder inside a 2.8 km one)
 
 def sf_date_key(r):
     return f"{r['base_time']:%Y-%m-%d}" if r['base_time'] is not None else sf_rel(r['run'])
@@ -2666,7 +2724,10 @@ def sf_no_runs(res=SF_RES[0]):
                     'with `ensmean/`, `member00/`, `run_info.json` and the time series files:')
         st.code(f'rsync -av ubuntu@smartmet-destine:/home/ubuntu/data/snowmodel_validation/figs_swe_seasonal_9km/ {SF9_DIR}/',language='bash')
         return
-    st.markdown(f'Copy the {res} output of `xgb-validate-swe-sf.py` here as `<model>/<start date>/<prediction>/`, for example '
+    st.markdown(f'Run the seasonal validation script, it writes straight into `{SF_DIR}` as `<model>/<start date>/<prediction>/`, '
+                'for example `swe-ml-2/20241101/ensmean/`:')
+    st.code('python cryo-ecxsf-performance.py 20241101 swe-ml-2',language='bash')
+    st.markdown(f'Older runs: copy the {res} output of `xgb-validate-swe-sf.py` here as `<model>/<start date>/<prediction>/`, for example '
                 '`FIN5/20231101/ensmean/` (Alps: `FIN5_Alps/20231101/ensmean/`). '
                 "A run's own `grid` in run_info.json, or a `_9km` / `_2.8km` suffix on the model folder, overrides the folder it is in.")
     st.code(f'rsync -av smartmet@firedanger.nsdc.fmi.fi:/home/users/smartmet/data/swe-validation/figs_swe_seasonal/ {SF_DIR}/',language='bash')
@@ -2949,6 +3010,8 @@ def sf_detail_any(runs,region,res):
 def sf_run_view(R,region,model,ts_only=False):
     # ts_only: below the monthly maps only the domain mean time series, the other score tabs are left out
     # monthly maps, scores and figures of one seasonal run (one model, region and start date)
+    if sfx_is_run(read_json(os.path.join(R['run'],'run_info.json'))):   # cryo-ecxsf-performance.py: the ECXENS like views
+        sfx_run_view(R,region,model); return
     run_path,preds,bt=R['run'],R['preds'],R['base_time']
     df=sf_metrics(preds)
     if df is None:
@@ -3087,11 +3150,336 @@ def sf_run_view(R,region,model,ts_only=False):
         table(show.round(4),hide_index=True)
         st.download_button('download scores (csv)',show.to_csv(index=False),file_name=f'swe_metrics_monthly_{sf_rel(run_path).replace(os.sep,"_")}.csv',mime='text/csv')
 
+# ---------------------------------------------------------------
+# Seasonal 2.8 km runs of cryo-ecxsf-performance.py ('layout': 'cryo-ecxsf' in run_info.json): the same views as the ECXENS page,
+# per lead month instead of lead day. Prediction folders ensmean, member00 and the adjusted products ensmean-adjusted,
+# member00-adjusted, ensmean-adjusted-era5l, member00-adjusted-era5l, ensmean-clim-adjusted (SNOWCAP climatology, ens mean only)
+# ---------------------------------------------------------------
+SFX_TAGS={'':('ECXSF','ECXSF','#1f77b4'),'-adjusted':('adjusted','ECXSF adjusted','#2ca02c'),
+          '-adjusted-era5l':('adjusted ERA5-Land','ECXSF adjusted ERA5-Land','#8c564b'),
+          '-clim-adjusted':('SNOWCAP climatology','SNOWCAP climatology from the start','#ff7f0e')}
+SFX_TAG_ORDER=list(SFX_TAGS)
+SFX_ROLES={'ensmean':'ens mean','member00':'control member (0)'}
+SFX_REF='SNOWCAP'
+
+def sfx_is_run(info): return info.get('layout')=='cryo-ecxsf'
+
+def sfx_tag(p):
+    lab=os.path.basename(str(p).rstrip('/'))
+    return next((t for t in sorted(SFX_TAGS,key=len,reverse=True) if t and lab.endswith(t)),'')
+
+def sfx_role(p):
+    lab=os.path.basename(str(p).rstrip('/')); t=sfx_tag(lab)
+    return lab[:-len(t)] if t else lab
+
+def sfx_groups(preds):
+    # [(role, {tag: folder})], ens mean first, then the control member, then others
+    g={}
+    for p in preds: g.setdefault(sfx_role(p),{})[sfx_tag(p)]=p
+    return sorted(g.items(),key=lambda kv:(list(SFX_ROLES).index(kv[0]) if kv[0] in SFX_ROLES else 9,kv[0]))
+
+def sfx_role_label(k):
+    if k in SFX_ROLES: return SFX_ROLES[k]
+    return f'member {int(k[6:])}' if k.startswith('member') and k[6:].isdigit() else k
+
+def sfx_month_scores(r):
+    parts=[('mean SWE',r.get('ecx_mean'),'{:.1f} mm'),(f'{SFX_REF} mean',r.get('ref_mean'),'{:.1f} mm'),
+           ('bias',r.get('ecx_bias'),'{:+.1f} mm'),('RMSE',r.get('ecx_rmse'),'{:.1f} mm'),('KGE',r.get('ecx_kge'),'{:.3f}'),
+           ('1° RMSE ECSF',r.get('ecsf_rmse'),'{:.1f} mm'),('MSE skill vs ECSF',r.get('skill_mse_vs_ecsf'),'{:+.2f}')]
+    hd=r.get('hkl_days')
+    if pd.notna(hd) and hd>0:
+        dim=pd.Timestamp(str(r['month'])+'-01').days_in_month
+        parts.append((f'{SFX_REF} days',f"{int(hd)} of {dim}"+(' (partial month)' if hd<dim else ''),'{}'))
+    return ' | '.join(f'{k} **{fmt(v,f)}**' for k,v,f in parts if pd.notna(v))
+
+def sfx_maps_view(preds,df,run_path,bt):
+    # one row of SWE maps per prediction: raw ECSF (1°), ECXSF, the adjusted products, SNOWCAP; then one row of bias maps
+    months=sorted({os.path.basename(f)[len('ecxsf_'):-4] for p in preds for f in glob.glob(os.path.join(glob.escape(p),'ecxsf_*.png'))})
+    if not months:
+        st.info('no monthly maps in this run'); return
+    groups=sfx_groups(preds)
+    c1,c2=st.columns([3,2])
+    if len(months)>1:
+        mon=c1.select_slider('lead month',options=months,value=months[0],format_func=lambda m:sf_month_label(m,bt),key=f'sfx_mon_{run_path}')
+    else:
+        mon=months[0]; c1.markdown(f'**month** {sf_month_label(mon,bt)}')
+    keys=[k for k,_ in groups]
+    show=c2.multiselect('predictions',keys,default=keys,format_func=sfx_role_label,key=f'sfx_show_{run_path}')
+    st.caption(f'Monthly mean SWE maps, same legend: raw ECSF (its own 1° grid), ECXSF, ECXSF adjusted to the {SFX_REF} start state, '
+               f'adjusted to ERA5-Land, the {SFX_REF} climatology started from the observed state (when there) and {SFX_REF} (500 m, '
+               f'the forecast window days of the month). Bias maps: raw ECSF minus {SFX_REF} on the 1° cells and every ECXSF product minus '
+               f'{SFX_REF} ({SFX_REF} averaged into the 2.8 km cells). Bias colours: soft within ±{MILD_BIAS:g} mm, strong beyond.')
+    ref=next((p for p in preds if os.path.basename(p)=='ensmean'),preds[0])   # SNOWCAP maps are in the raw ens mean folder
+    ym=f'{mon[:4]}-{mon[4:]}'
+    for k,G in groups:
+        if k not in show: continue
+        fs=[G.get(t) for t in SFX_TAG_ORDER]; raw=G.get('') or next(p for p in fs if p)
+        collapsed=k!='ensmean'
+        box=st.expander(sfx_role_label(k),expanded=False) if collapsed else st.container()
+        with box:
+            if not collapsed: st.markdown(f'#### {sfx_role_label(k)}')
+            for p in fs:
+                if p is None or df is None: continue
+                r=df[(df['pred']==os.path.basename(p))&(df['month']==ym)]
+                if not r.empty: st.markdown(f'{sf_name(p)}: '+sfx_month_scores(r.iloc[0]))
+            f=lambda p,stem: os.path.join(p,f'{stem}_{mon}.png') if p else ''
+            img_row([(f(raw,'ecsf'),'raw ECSF')]+[(f(p,'ecxsf'),SFX_TAGS[t][1]) for t,p in zip(SFX_TAG_ORDER,fs)]+[(f(ref,'hkl'),SFX_REF)])
+            img_row([(f(raw,'bias_ecsf_hkl'),f'raw ECSF minus {SFX_REF}')]+[(f(p,'bias_ecxsf_hkl'),f'{SFX_TAGS[t][1]} minus {SFX_REF}')
+                                                                     for t,p in zip(SFX_TAG_ORDER,fs)])
+
+def sfx_ts_lines(d):
+    # columns of swe_domain_mean_timeseries*.csv: (column, name, colour, dash)
+    out=[(f"ecxsf{t.replace('-','_')}_ensmean",SFX_TAGS[t][1]+('' if t=='-clim-adjusted' else ' ens mean'),SFX_TAGS[t][2],'solid' if t else 'dot')
+         for t in SFX_TAG_ORDER]
+    return [x for x in out if x[0] in d and d[x[0]].notna().any()]+([('hkl',SFX_REF,'#d7191c','solid')] if 'hkl' in d and d['hkl'].notna().any() else [])
+
+def sfx_domain_ts(run_path,key):
+    d=sf_timeseries(run_path)
+    if d is None:
+        st.info('no domain mean time series in this run'); return
+    lines=sfx_ts_lines(d)
+    c1,c2=st.columns([1,4])
+    if 'hkl' in d and d['hkl'].notna().any():
+        for col,lab,_,_ in lines:
+            if col=='hkl': continue
+            b=d.dropna(subset=[col,'hkl'])
+            if len(b)<2: continue
+            e=b[col]-b['hkl']
+            c1.metric(f'{lab} bias',fmt(e.mean(),'{:+.1f} mm'))
+            c1.metric(f'{lab} RMSE',fmt(float(np.sqrt((e**2).mean())),'{:.1f} mm'))
+    fig=go.Figure()
+    mem=sf_ts_members(d)
+    if mem and c1.toggle('ECXSF members',value=True,key=f'sfx_ts_mem_{key}'):
+        for i,c in enumerate(mem):
+            fig.add_scatter(x=d['valid_time'],y=d[c],mode='lines',line=dict(color='#1f77b4',width=0.6),opacity=0.35,hoverinfo='skip',
+                            name=f'ECXSF members ({len(mem)})',legendgroup='members',showlegend=i==0)
+    for col,lab,color,dash in lines:
+        x=d.dropna(subset=[col])
+        fig.add_scatter(x=x['valid_time'],y=x[col],mode='lines',name=lab,line=dict(color=color,dash=dash,width=2.6 if col=='hkl' else 2.2),
+                        hovertemplate='%{y:.1f} mm')
+    fig.update_layout(height=450,yaxis_title='domain mean SWE (mm)',hovermode='x unified',legend=dict(orientation='h',y=1.1),margin=dict(t=30))
+    with c2: chart(fig,key=f'sfx_domts_{key}')
+    st.caption(f'Daily mean SWE over the {SFX_REF} area on the 2.8 km grid, the same cells for every line, over the whole forecast window. '
+               'Bias and RMSE on the left use these daily domain means.')
+    with st.expander('time series table'):
+        table(d.round(2),hide_index=True)
+
+def sfx_members_ts(run_path):
+    # every member, their mean and SNOWCAP, one row per region and one column per product (as the ECXENS members view)
+    d=read_csv(os.path.join(run_path,'members_timeseries.csv'))
+    if d is None or not {'region','source','member','swe_mm'}<=set(d.columns):
+        img_row([(os.path.join(run_path,'swe_domain_mean_timeseries.png'),None)]); return
+    d=d.copy(); d['date']=pd.to_datetime(d['date'])
+    srcs=[s for s in [v[1] for v in SFX_TAGS.values()] if s in set(d['source'])]
+    names={k:v.get('name',k) for k,v in (read_json(os.path.join(run_path,'run_info.json')).get('regions') or {}).items()}
+    names['all']='whole domain'
+    regs=[r for r in ['all']+list(names) if r in set(d['region'])]
+    regs=list(dict.fromkeys(regs))
+    c1,c2=st.columns([3,2])
+    labs=c1.multiselect('forecasts side by side',srcs,default=[s for s in srcs if s!=SFX_TAGS['-clim-adjusted'][1]] or srcs,key=f'sfx_mem_srcs_{run_path}')
+    show=c2.radio('members',['lines','band'],horizontal=True,key=f'sfx_mem_show_{run_path}',format_func={'lines':'every member','band':'10 to 90 % band'}.get)
+    reg=c1.multiselect('regions',regs,default=regs,format_func=lambda r:names.get(r,r),key=f'sfx_mem_regs_{run_path}')
+    regs=[r for r in regs if r in reg]
+    if not labs or not regs:
+        st.info('pick at least one forecast and one region'); return
+    from plotly.subplots import make_subplots
+    col={v[1]:v[2] for v in SFX_TAGS.values()}
+    nrow,ncol=len(regs),len(labs)
+    fig=make_subplots(rows=nrow,cols=ncol,column_titles=labs,row_titles=[names.get(r,r) for r in regs],shared_xaxes=True,
+                      shared_yaxes='rows',vertical_spacing=min(0.04,0.3/max(nrow,1)),horizontal_spacing=0.02)
+    h_all=d[d['source']==SFX_REF]
+    for ri,r in enumerate(regs):
+        h=h_all[h_all['region']==r].sort_values('date')
+        for ci,lab in enumerate(labs):
+            rr,cc=ri+1,ci+1; first=ri==0
+            m=d[(d['region']==r)&(d['source']==lab)]
+            if m.empty: continue
+            if m['member'].nunique()>1:
+                if show=='lines':
+                    for j,(mem,g) in enumerate(m.groupby('member')):
+                        g=g.sort_values('date')
+                        fig.add_scatter(x=g['date'],y=g['swe_mm'],mode='lines',line=dict(color=col[lab],width=0.6),opacity=0.4,hoverinfo='skip',
+                                        name=f'{lab} members',legendgroup=f'mem_{lab}',showlegend=first and j==0,row=rr,col=cc)
+                else:
+                    q=m.groupby('date')['swe_mm'].quantile([0.1,0.9]).unstack()
+                    fig.add_scatter(x=q.index,y=q[0.9],mode='lines',line=dict(width=0),hoverinfo='skip',showlegend=False,row=rr,col=cc)
+                    fig.add_scatter(x=q.index,y=q[0.1],mode='lines',line=dict(width=0),fill='tonexty',fillcolor=latest_rgba(col[lab],0.3),
+                                    name=f'{lab} members 10 to 90 %',hoverinfo='skip',legendgroup=f'band_{lab}',showlegend=first,row=rr,col=cc)
+            mean=m.groupby('date')['swe_mm'].mean()
+            fig.add_scatter(x=mean.index,y=mean.values,mode='lines',line=dict(color='black',width=2),name='member mean',
+                            legendgroup='mean',showlegend=first and ci==0,hovertemplate=f'{lab} mean %{{y:.1f}} mm',row=rr,col=cc)
+            if not h.empty:
+                fig.add_scatter(x=h['date'],y=h['swe_mm'],mode='lines',line=dict(color='#d7191c',width=2.2),name=SFX_REF,
+                                legendgroup='ref',showlegend=first and ci==0,hovertemplate=f'{SFX_REF} %{{y:.1f}} mm',row=rr,col=cc)
+    fig.update_layout(height=230*nrow+110,hovermode='x unified',legend=dict(orientation='h',y=1+60/(230*nrow+110)),margin=dict(t=90,r=150))
+    fig.for_each_annotation(lambda a:a.update(textangle=0,xanchor='left',font=dict(size=12)) if a.x is not None and a.x>0.99 else None)
+    fig.update_yaxes(showticklabels=True); fig.update_xaxes(showticklabels=True,row=nrow)
+    chart(fig,key=f'sfx_mem_{run_path}_{"_".join(labs)}_{"_".join(regs)}_{show}')
+    st.caption('Rows: regions, columns: forecasts. The SWE scale (mm) is the same along each row. Daily mean SWE of every member on the '
+               f'2.8 km grid over the {SFX_REF} cells of the region.')
+
+def sfx_lead_files(run_path):
+    return {t:p for t in SFX_TAG_ORDER for p in [os.path.join(run_path,f'swe_scores_lead_month_ensmean{t}.csv')] if os.path.exists(p)}
+
+def sfx_lead_view(run_path):
+    # lead month table: rows lead 0 (start month), 1, ...; RMSE (and ME) for the whole domain and every region
+    files=sfx_lead_files(run_path)
+    if not files:
+        st.info(f'no lead month table in this run (needs {SFX_REF} for the forecast months)'); return
+    c1,c2=st.columns([3,2])
+    t=c1.radio('forecast',list(files),horizontal=True,format_func=lambda x:SFX_TAGS[x][1],key=f'sfx_lead_prod_{run_path}') if len(files)>1 else next(iter(files))
+    sc=c2.radio('score',['RMSE','ME'],horizontal=True,key=f'sfx_lead_sc_{run_path}',format_func={'RMSE':'RMSE','ME':'ME (bias)'}.get)
+    d=read_csv(files[t])
+    cols=[c for c in d.columns if c.startswith(sc+' ')]
+    show=d[['lead month','month']+[c for c in ('SNOWCAP days',) if c in d]+cols].rename(columns={c:c[len(sc)+1:].replace(' (mm)','') for c in cols})
+    cfg={c:st.column_config.NumberColumn(c,format='%.1f') for c in show.columns if c not in ('lead month','month','SNOWCAP days')}
+    cfg['lead month']=st.column_config.NumberColumn('lead month',help='0 = forecast start month')
+    st.markdown(f'**{sc} (mm) of the {SFX_TAGS[t][1]} ens mean monthly mean against {SFX_REF}**')
+    table(show,hide_index=True,column_config=cfg)
+    long=show.melt(id_vars=['lead month'],value_vars=[c for c in cfg if c!='lead month'],var_name='region',value_name='mm')
+    f=px.line(long,x='lead month',y='mm',color='region',markers=True,height=380,labels={'region':'','mm':f'{sc} (mm)'})
+    f.update_traces(selector=dict(name='whole domain'),line=dict(width=3.5,color='black'))
+    if sc=='ME': f.add_hline(y=0,line_color='black',line_width=0.6)
+    f.update_layout(xaxis=dict(dtick=1))
+    chart(f,key=f'sfx_lead_{run_path}_{t}_{sc}')
+    if len(files)>1:   # every product side by side, whole domain
+        both=pd.concat([read_csv(p).assign(forecast=SFX_TAGS[x][1]) for x,p in files.items()])
+        cw=f'{sc} whole domain (mm)'
+        if cw in both:
+            f=px.line(both,x='lead month',y=cw,color='forecast',markers=True,height=340,title=f'{sc}, whole domain, every forecast',
+                      color_discrete_map={v[1]:v[2] for v in SFX_TAGS.values()},labels={cw:f'{sc} (mm)','forecast':''})
+            if sc=='ME': f.add_hline(y=0,line_color='black',line_width=0.6)
+            f.update_layout(xaxis=dict(dtick=1))
+            chart(f,key=f'sfx_lead_all_{run_path}_{sc}')
+    st.caption(f'ME = forecast minus {SFX_REF}, positive = too much snow. Lead month 0 is the start month. {SFX_REF} days: the days the '
+               'month averages (forecast window days only, fewer on the partial last month).')
+    st.download_button('download table (csv)',d.to_csv(index=False),file_name=f'lead_month{t}_{sf_rel(run_path).replace(os.sep,"_")}.csv',
+                       mime='text/csv',key=f'sfx_lead_dl_{run_path}_{t}')
+
+def sfx_regions_view(preds,run_path):
+    # mean SWE per region and day (every product), and the monthly scores per region of the ens means
+    d=None; regs=sf_ts_regions(run_path)
+    rows=[]
+    for k,n,_ in [('all','whole domain',None)]+regs:
+        x=sf_timeseries(run_path,None if k=='all' else k)
+        if x is None: continue
+        for col,lab,_,_ in sfx_ts_lines(x):
+            rows.append(x[['valid_time',col]].rename(columns={col:'SWE'}).assign(line=lab,region_name=n))
+    if rows:
+        d=pd.concat(rows,ignore_index=True)
+        rn=list(dict.fromkeys(d['region_name']))
+        lines=[]
+        for x in rows: lines+= [x['line'].iloc[0]]
+        lines=list(dict.fromkeys(lines))
+        cmap={v[1]+('' if t=='-clim-adjusted' else ' ens mean'):v[2] for t,v in SFX_TAGS.items()}; cmap[SFX_REF]='#d7191c'
+        f=px.line(d,x='valid_time',y='SWE',color='line',facet_col='region_name',facet_col_wrap=3,height=260*(-(-len(rn)//3))+80,
+                  category_orders={'region_name':rn,'line':lines},color_discrete_map=cmap,labels={'SWE':'mean SWE (mm)','line':'','valid_time':''})
+        f.for_each_annotation(lambda x:x.update(text=x.text.split('=')[-1]))
+        f.update_yaxes(matches=None,showticklabels=True); f.update_layout(hovermode='x unified',legend=dict(orientation='h',y=1.06),margin=dict(t=50))
+        st.markdown('**Mean SWE per region and day** (same cells for every line)')
+        chart(f,key=f'sfx_reg_ts_{run_path}')
+    parts=[]
+    for p in preds:
+        if sfx_role(p)!='ensmean': continue
+        r=read_csv(os.path.join(p,SF_REGION_FILE))
+        if r is not None: parts.append(r.assign(source=SFX_TAGS[sfx_tag(p)][1]))
+    if not parts:
+        st.info(f'no regional scores in this run (needs {SFX_REF})'); return
+    m=pd.concat(parts,ignore_index=True)
+    m['lead']=m['lead_month']-1
+    regn=list(dict.fromkeys(m['region_name']))
+    c1,c2=st.columns([3,2])
+    sc=c1.radio('score',['rmse','bias','mae'],horizontal=True,format_func=lambda x:FC_METRICS[x][0],key=f'sfx_reg_sc_{run_path}')
+    cmap={v[1]:v[2] for v in SFX_TAGS.values()}
+    g=m.groupby(['region_name','source'],sort=False)[f'ecx_{sc}'].mean().reset_index()
+    f=px.bar(g,x='region_name',y=f'ecx_{sc}',color='source',barmode='group',height=400,color_discrete_map=cmap,
+             category_orders={'region_name':regn},title=f'{FC_METRICS[sc][0]}, ens mean, mean over the lead months',
+             labels={'region_name':'',f'ecx_{sc}':FC_METRICS[sc][1],'source':''})
+    if sc=='bias': f.add_hline(y=0,line_color='black',line_width=0.6)
+    chart(f,key=f'sfx_reg_bar_{run_path}_{sc}')
+    reg=c2.selectbox('per lead month, region',regn,key=f'sfx_reg_pick_{run_path}')
+    f=px.line(m[m['region_name']==reg],x='lead',y=f'ecx_{sc}',color='source',markers=True,height=360,color_discrete_map=cmap,
+              title=f'{FC_METRICS[sc][0]} per lead month, {reg}',labels={'lead':'lead month',f'ecx_{sc}':FC_METRICS[sc][1],'source':''})
+    if sc=='bias': f.add_hline(y=0,line_color='black',line_width=0.6)
+    f.update_layout(xaxis=dict(dtick=1))
+    chart(f,key=f'sfx_reg_lead_{run_path}_{sc}_{reg}')
+    with st.expander('scores per region and month'):
+        table(m.drop(columns=['lead']).round(2),hide_index=True)
+    img_row([(os.path.join(run_path,'swe_domain_mean_timeseries_regions.png'),'figure of the validation script')])
+
+def sfx_run_view(R,region,model):
+    # monthly maps, time series, members, regions, lead month table and scores of one seasonal run, as the ECXENS page
+    run_path,preds,bt=R['run'],R['preds'],R['base_time']
+    df=sf_metrics(preds)
+    if df is not None: df['lead']=df['lead_month']-1
+    hkl=sf_has_hkl(df)
+    names=[sf_name(p) for p in preds]
+    views=['Maps','Domain mean time series','Ensemble members']
+    if any(os.path.exists(os.path.join(p,SF_REGION_FILE)) for p in preds) or sf_ts_regions(run_path): views.append('Regions')
+    if sfx_lead_files(run_path): views.append('Lead month table')
+    if hkl: views+=['Scores vs lead month','Period summary']
+    if df is not None: views.append('Scores table')
+    vkey='sfx_view'
+    if st.session_state.get(vkey) not in views: st.session_state[vkey]='Maps'
+    view=st.radio('show',views,horizontal=True,key=vkey,label_visibility='collapsed')
+    if not hkl:
+        st.caption(f'No {SFX_REF} for this start date: forecast maps, mean SWE and member time series only.')
+    order={'name':names}
+    if view=='Maps':
+        sfx_maps_view(preds,df,run_path,bt)
+    elif view=='Domain mean time series':
+        sfx_domain_ts(run_path,key=run_path)
+    elif view=='Ensemble members':
+        sfx_members_ts(run_path)
+    elif view=='Regions':
+        sfx_regions_view(preds,run_path)
+    elif view=='Lead month table':
+        sfx_lead_view(run_path)
+    elif view=='Scores vs lead month':
+        mets=st.multiselect('scores',[m for m in FC_METRICS if f'ecx_{m}' in df],default=['bias','rmse','kge'],format_func=lambda m:FC_METRICS[m][0],
+                            key='sfx_mets')
+        cols=st.columns(2)
+        for i,m in enumerate(mets):
+            f=px.line(df,x='lead',y=f'ecx_{m}',color='name',markers=True,height=340,title=FC_METRICS[m][0],category_orders=order,
+                      labels={'lead':'lead month','name':'prediction',f'ecx_{m}':FC_METRICS[m][1] or m})
+            if m=='bias': f.add_hline(y=0,line_color='black',line_width=0.6)
+            f.update_layout(xaxis=dict(dtick=1))
+            with cols[i%2]: chart(f,key=f'sfx_met_{m}')
+        if 'skill_mse_vs_ecsf' in df and df['skill_mse_vs_ecsf'].notna().any():
+            st.markdown(f'**ECXSF vs raw ECSF, both against {SFX_REF} on the 1° ECSF cells**')
+            b=df.dropna(subset=['ecsf_rmse'])
+            both=pd.concat([b[['lead','name','ecx1_rmse']].rename(columns={'ecx1_rmse':'v'}).assign(source='ECXSF'),
+                            b[['lead','name','ecsf_rmse']].rename(columns={'ecsf_rmse':'v'}).assign(source='ECSF raw')])
+            c1,c2=st.columns(2)
+            f=px.line(both,x='lead',y='v',color='name',line_dash='source',markers=True,height=360,title='RMSE, 1° cells',
+                      labels={'lead':'lead month','v':'mm','name':'prediction','source':''})
+            with c1: chart(f,key='sfx_ecsf_rmse')
+            f=px.bar(b,x='lead',y='skill_mse_vs_ecsf',color='name',barmode='group',height=360,title='MSE skill vs raw ECSF',
+                     labels={'lead':'lead month','skill_mse_vs_ecsf':'','name':''})
+            f.add_hline(y=0,line_color='black',line_width=0.6)
+            with c2: chart(f,key='sfx_ecsf_skill')
+    elif view=='Period summary':
+        summ=[]
+        for p in preds:
+            d=df[df['pred']==os.path.basename(p)]
+            row={'prediction':sf_name(p),'months':len(d)}
+            for k,l in [('ecx_mean','mean SWE (mm)'),('ref_mean',f'{SFX_REF} mean (mm)'),('ecx_bias','bias (mm)'),('ecx_mae','MAE (mm)'),
+                        ('ecx_rmse','RMSE (mm)'),('ecx_r','r'),('ecx_kge','KGE'),('ecsf_rmse','1° RMSE ECSF (mm)'),('ecx1_rmse','1° RMSE ECXSF (mm)'),
+                        ('skill_mse_vs_ecsf','MSE skill vs ECSF')]:
+                if k in d and d[k].notna().any(): row[l]=d[k].mean()
+            summ.append(row)
+        st.markdown('**Means over the lead months**')
+        table(pd.DataFrame(summ).round(3),hide_index=True)
+    elif view=='Scores table':
+        show=df.drop(columns=['pred']).rename(columns={'name':'prediction'})
+        table(show.round(4),hide_index=True)
+        st.download_button('download scores (csv)',show.to_csv(index=False),file_name=f'swe_metrics_monthly_{sf_rel(run_path).replace(os.sep,"_")}.csv',mime='text/csv')
+
 def page_compare_seasonal():
     st.title('Compare model predictions: seasonal 215 days (ECXSF)')
     allruns=sf_all_runs()
     if not allruns:
-        st.warning(f'no seasonal validation results (swe_metrics_monthly.csv) in {SF_DIR} or {SF9_DIR}'); sf_no_runs(); return
+        st.warning(f'no seasonal validation results (swe_metrics_monthly.csv) in {", ".join(SF_DIRS+SF9_DIRS) or SF_DIR}'); sf_no_runs(); return
     c1,c2=st.columns([2,3])
     view=c1.radio('view',CMP_VIEWS,horizontal=True,key='sfc_view')
     have=[x for x in SF_RES if any(r['res']==x for r in allruns)]
@@ -3675,6 +4063,86 @@ def page_latest():
                                    file_name=f"{k}_swe_{lat:.4f}N_{lon:.4f}E.csv",mime='text/csv',key=f'latest_dl_{k}')
 
 # ---------------------------------------------------------------
+# Page: CLMS+SNOWCAP model, training (next model, in development)
+# SNOWCAP SWE at the 20 000 SNOWCAP training locations and CLMS satellite SWE at the ECA&D (E-OBS) snow depth stations as one target
+# files in <snowmodel directory>/CLMS_SUBDIR: stations.txt (eobs_stations_to_lonlat.py), eobs_stations_map.png and eobs_stations_clms_validity_map.png
+# (plot-eobs-stations.py), CLMS_swe_clms_stations_*_daily.csv (ts-clms-swe.py); reanalysis inputs of the stations in
+# <snowmodel directory>/training_inputs/reanalysis/*_clms_* (ts-reanalysis-clms.py)
+# ---------------------------------------------------------------
+CLMS_SUBDIR='CLMS+EOBS'
+CLMS_MAP='eobs_stations_map.png'
+CLMS_VALID_MAP='eobs_stations_clms_validity_map.png'
+CLMS_PERIOD=('2015-09-01','2024-09-01')   # same days as the SNOWCAP target (snow years 2015/16 to 2023/24)
+CLMS_INTRO=(
+    'The next model edition is trained on two SWE targets together: **SNOWCAP** SWE (500 m) at the 20 000 SNOWCAP training locations '
+    'in the Alps and Fenno-Scandinavia, as before, and **CLMS** satellite SWE (Copernicus Land Monitoring Service, 5 km, daily, '
+    'Northern Hemisphere) at the ECA&D snow depth stations (the stations behind E-OBS). The CLMS locations add sites over a much larger '
+    'part of Europe and more low elevation and forest sites, so the model sees more snow climates than the two SNOWCAP domains.')
+CLMS_PLAN=[
+    ('Locations','SNOWCAP: the 20 000 training locations of the current model. CLMS: the ECA&D daily snow depth stations '
+                 '(blended series) inside 40 to 75°N, 15°W to 40°E.'),
+    ('Target','SNOWCAP SWE at the SNOWCAP locations, CLMS SWE (HSNOW-M:CLMS:5051, converted to mm) at the stations. '
+              'CLMS has no values over mountains, glaciers and water: masked stations give no target rows.'),
+    ('Period',f'{CLMS_PERIOD[0]} to {CLMS_PERIOD[1]}, the same days as the SNOWCAP target, for both sources.'),
+    ('Predictors','the same features as the current model (ERA5-Land, ERA5 pressure levels, terrain and land cover), '
+                  'fetched for the stations with the same scripts; every file name carries a snowcap or clms tag.'),
+    ('Open questions','how to handle the bias between CLMS and SNOWCAP (a target source feature, sample weights, or a check '
+                      'where both exist), whether to use the station snow depth to filter CLMS rows, deep snow where the '
+                      'microwave retrieval saturates, and keeping the stations away from the independent validation locations.'),
+]
+
+def clms_status(cdir):
+    # what of the pipeline is on disk: (step, done, note)
+    st_txt=os.path.join(cdir,'stations.txt')
+    clms=sorted(glob.glob(os.path.join(cdir,'CLMS_swe_clms_stations_*_daily.csv')))
+    rean=glob.glob(os.path.join(base,'training_inputs','reanalysis','*_clms_*.csv'))
+    return [('station list (stations.txt)',os.path.exists(st_txt),stamp(st_txt) if os.path.exists(st_txt) else ''),
+            ('CLMS SWE at the stations (ts-clms-swe.py)',bool(clms),f'{len(clms)} batch file(s)' if clms else ''),
+            ('reanalysis predictors at the stations (ts-reanalysis-clms.py)',bool(rean),f'{len(rean)} file(s)' if rean else ''),
+            ('merged training table SNOWCAP + CLMS',False,''),
+            ('training and validation',False,'')]
+
+def page_clms_training():
+    st.title('CLMS+SNOWCAP model: training')
+    st.caption('Next model, in development. This page grows as the work goes on.')
+    st.markdown(CLMS_INTRO)
+    cdir=os.path.join(base,CLMS_SUBDIR)
+
+    # ---- maps: SNOWCAP training locations (Scandinavia, Alps) and the CLMS stations side by side
+    st.subheader('Training locations')
+    panels=[(base_file(f'{TRAIN_LOC_FIGS[a]}_map_height.png'),f'SNOWCAP: {a}') for a in TRAIN_LOC_FIGS]
+    panels.append((os.path.join(cdir,CLMS_MAP),'CLMS: ECA&D snow depth stations'))
+    have=[(p,c) for p,c in panels if os.path.exists(p)]
+    if have: img_row(have)
+    missing=[os.path.relpath(p,base) for p,_ in panels if not os.path.exists(p)]
+    if missing: st.info('not found: '+', '.join(missing)+(' (python plot-eobs-stations.py)' if any(CLMS_MAP in m for m in missing) else ''))
+    st.caption('SNOWCAP maps coloured by elevation (the same figures as on the Training and model performance page). '
+               'Station map coloured by station height, grey = outside the fetch box.')
+    sp=os.path.join(cdir,'stations.txt')
+    sd=read_csv(sp)
+    if sd is not None and {'latitude','longitude'}<=set(sd.columns):
+        ins=sd['latitude'].between(40,75)&sd['longitude'].between(-15,40)
+        c=st.columns(4)
+        c[0].metric('ECA&D snow depth stations',f'{len(sd):,}')
+        c[1].metric('inside the fetch box',f'{int(ins.sum()):,}')
+        c[2].metric('SNOWCAP training locations','20 000')
+        if 'cn' in sd: c[3].metric('countries (inside the box)',int(sd.loc[ins,'cn'].nunique()))
+    vp=os.path.join(cdir,CLMS_VALID_MAP)
+    if os.path.exists(vp):
+        with st.expander('CLMS SWE at the stations: share of days with a value, masked stations',expanded=False):
+            img(vp)
+
+    # ---- plan
+    st.subheader('What is going to happen')
+    for k,v in CLMS_PLAN: st.markdown(f'**{k}:** {v}')
+
+    # ---- status from the files on disk
+    st.subheader('Status')
+    t=pd.DataFrame([{'step':s,'done':'yes' if d else 'not yet','':n} for s,d,n in clms_status(cdir)])
+    table(t,hide_index=True)
+    st.caption(f'read from the files in {cdir} and the reanalysis inputs folder')
+
+# ---------------------------------------------------------------
 # Navigation: sidebar sections, in this order. (full page name, name in the menu under its section, page, url)
 # Streamlit without st.navigation (< 1.36) gets one radio with the full names in the same order.
 NAV={'':[('Overview','Overview',page_overview,'overview')],
@@ -3688,6 +4156,7 @@ NAV={'':[('Overview','Overview',page_overview,'overview')],
                                ('SWE predictions (past): seasonal 215 days (9 km)','seasonal 215 days (9 km)',page_seasonal_9,'prediction-seasonal-9km')],
      'Compare model predictions':[('Compare model predictions: 10 and 15 days','10 and 15 days',page_compare,'compare-10-15-days'),
                                   ('Compare model predictions: seasonal','seasonal',page_compare_seasonal,'compare-seasonal')],
+     'CLMS+SNOWCAP model':[('CLMS+SNOWCAP model: training','Training',page_clms_training,'clms-snowcap-training')],
      }
 # the menu is drawn by the app itself (navigation hidden), so it sits under the sidebar title and not above it;
 # streamlit versions without the hidden position get streamlit's own menu at the top of the sidebar

@@ -2,6 +2,9 @@
 """
 Fetches the reanalysis time series of the SWE model locations from SmartMet servers (timeseries plugin), the sources and
 features chosen in a yml file
+
+python ts-reanalysis-snowcap.py training
+python ts-reanalysis-snowcap.py validation
 """
 import os, sys, json
 import requests
@@ -101,7 +104,7 @@ SOURCES = {
         'ro': 'RO-M:ERA5+L:5109:1:0:1',
         'sf': 'SNACC-KGM2:ERA5+L:5109:1:0:1',
         'tp': 'RR-M:ERA5+L:5109:1:0:1',
-        'tmax': 'TMAX-24-K:ERA5+L:5109:1:0:1',
+        'tmax': 'TMAX-24-K:ERA5+L:5093:1:0:1',
     }),
     'era5': dict(url='http://smartmet.xyz:8080', product='ERA5', batch=2000, keys={
         **{f'{v}{p}': f'{k}:ERA5:5021:2:{p}:1:0' for v, k in
