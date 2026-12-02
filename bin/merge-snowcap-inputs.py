@@ -25,6 +25,7 @@ df_merged = df_merged.dropna(subset=['SWE', 'sde'], how='all')
 # change negative SWE values to 0.0 
 df_merged['SWE'] = df_merged['SWE'].clip(lower=0.0)
 df_merged['sde'] = df_merged['sde'].clip(lower=0.0)
+df_merged = df_merged.rename(columns={'sde': 'SDE'}) # easier to separate from reanalysis features
 df_merged['utctime'] = pd.to_datetime(df_merged['utctime'])
 print(df_merged)
 
@@ -74,6 +75,7 @@ for product, feat in reanalysis:
         df_feat = df_feat.drop_duplicates(keys)
     n_before = len(df_merged)
     df_merged = pd.merge(df_merged, df_feat, on=keys, how='left')
+    print(df_merged)
     del df_feat
     print(f'{product} {feat}: rows {n_before} -> {len(df_merged)}, nan fraction {df_merged[feat].isna().mean():.3f}')
 
