@@ -29,7 +29,7 @@ startTime = time.time()
 variant='cryoscope'
 optuna_tag=sys.argv[1]
 
-TARGET='SWE'           # 'SWE' or 'SDE'
+TARGET='SDE'           # 'SWE' or 'SDE'
 INPUT='snowcap'        # 'snowcap' or 'snowcap_clms'
 
 data_dir='/home/ubuntu/data/cryoscope/snowmodel/'

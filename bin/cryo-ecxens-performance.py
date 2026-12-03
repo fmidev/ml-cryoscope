@@ -4,7 +4,11 @@ cryo-ecxens-performance.py
 
 Validate ECXENS SWE forecasts against SNOWCAP SWE (Scandinavia 500 m), CryoSCOPE layout.
 
-usage: python cryo-ecxens-performance.py [BASE] [MODEL] [redo | redo-adjusted | redo-era5l]      e.g. python cryo-ecxens-performance.py 20191210 swe-ml-2
+usage: python cryo-ecxens-performance.py [BASE] [MODEL] [redo | redo-adjusted | redo-era5l | force]      e.g. python cryo-ecxens-performance.py 20191210 SWE-snowcap
+
+The ECXENS file names do not say which model made them, so before validating, every ECXENS product is checked against the
+model file (models/mdl_swe_cryoscope_<MODEL>.json): ECXENS files older than the model can not come from it (e.g. swe-ml-2
+forecasts still in ECXENS/) and the run stops. 'force' skips this check.
 
 The first run computes everything. A later run computes only what is missing: every prediction keeps in the state file
 (.state-raw.json / .state-adjusted.json in the run folder) the inputs it was made from (ECXENS, ECENS, ECENS remapped to
@@ -92,7 +96,8 @@ from matplotlib.colors import ListedColormap, BoundaryNorm, LogNorm
 
 # ---------------------------------------------------------------- config
 BASE = sys.argv[1] if len(sys.argv) > 1 else '20261121'       # forecast base date, YYYYMMDD
-MODEL = sys.argv[2] if len(sys.argv) > 2 else 'swe-ml-2'      # model edition that produced ECXENS (goes into every file name)
+MODEL = sys.argv[2] if len(sys.argv) > 2 else 'SWE-snowcap'   # model edition that produced ECXENS (goes into every file name)
+FORCE = 'force' in sys.argv[3:]   # True: no check that the ECXENS files are newer than the model file
 REDO = 'redo' in sys.argv[3:]   # True: everything again; False: finished predictions skipped, existing pngs kept
 REDO_ADJ = REDO or 'redo-adjusted' in sys.argv[3:]   # every adjusted product and its comparison again, raw kept
 REDO_ERA5L = REDO_ADJ or 'redo-era5l' in sys.argv[3:]  # the ERA5-Land adjusted product and its comparison again
@@ -115,6 +120,7 @@ ECX_DIR = SNOW_ROOT + 'ECXENS/'
 ECENS_DIRS = [SNOW_ROOT + 'ECENS/', ECX_DIR, SNOW_ROOT]      # first directory holding a matching file wins
 SNOWCAP_DIRS = [SNOW_ROOT + 'SNOWCAP/', ECX_DIR, SNOW_ROOT]
 OUT_ROOT = SNOW_ROOT + 'ecxens_validation/'
+MODEL_FILE = f'{SNOW_ROOT}models/mdl_swe_cryoscope_{BASE_MODEL}.json'   # the trained model: ECXENS older than this is from another model
 OUTDIR = f'{OUT_ROOT}{MODEL}/{BASE_TAG}'
 PREFIX = f'{MODEL}_{BASE_TAG}'
 
@@ -414,13 +420,18 @@ class Source:
     def members(self):
         return list(self.numbers)
 
+    def files(self):
+        if self.split:
+            return [self.path.format(m=m) for m in self.numbers] + ([self.mean_path] if self.mean_path else [])
+        return [self.path]
+
     def mtime(self):
         """Newest modification time of the files: a changed forecast makes its results be done again."""
-        if self.split:
-            ps = [self.path.format(m=m) for m in self.numbers] + ([self.mean_path] if self.mean_path else [])
-        else:
-            ps = [self.path]
-        return max((os.path.getmtime(p) for p in ps if os.path.exists(p)), default=0.0)
+        return max((os.path.getmtime(p) for p in self.files() if os.path.exists(p)), default=0.0)
+
+    def oldest(self):
+        """(modification time, file) of the oldest file: one older than the model file can not come from that model."""
+        return min(((os.path.getmtime(p), p) for p in self.files() if os.path.exists(p)), default=(0.0, None))
 
     def load(self, m):
         if self.split:
@@ -1578,10 +1589,27 @@ def clear_product():
         print(f"removed the earlier {MODEL_LABEL} results: {', '.join(gone)}")
 
 
+def check_model_age(src, label):
+    """Stops when an ECXENS file of this product is older than the model file (made by an earlier model); 'force' skips it."""
+    if FORCE:
+        return
+    if not os.path.exists(MODEL_FILE):
+        print(f"WARNING: no model file {MODEL_FILE}, can not check that the {label} files come from {MODEL}")
+        return
+    t, p = src.oldest()
+    tm = os.path.getmtime(MODEL_FILE)
+    if p and t < tm:
+        raise SystemExit(f"{label}: {os.path.basename(p)} ({pd.Timestamp(t, unit='s'):%Y-%m-%d %H:%M} UTC) is older than the model "
+                         f"{os.path.basename(MODEL_FILE)} ({pd.Timestamp(tm, unit='s'):%Y-%m-%d %H:%M} UTC), so it is not a {MODEL} forecast. "
+                         f"Put the {MODEL} ECXENS files of {BASE_TAG} into {ECX_DIR} (prep-ecxens-validation.sh), or add 'force' if they are right.")
+    print(f"{label}: files newer than the {MODEL} model file, ok")
+
+
 def run_model(snowcap, snowcap_files, ecx_src, clms_on=False):
     """Every result for one ECXENS product into OUTDIR (set_product first). Returns (ens mean loader, anything redone).
     Predictions finished in an earlier run with the same ECXENS files are skipped (REDO does them again)."""
     global SKIP_PNG
+    check_model_age(ecx_src, MODEL_LABEL)
     os.makedirs(OUTDIR, exist_ok=True)
     st = read_state()
     mtime = ecx_src.mtime()
